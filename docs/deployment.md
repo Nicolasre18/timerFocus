@@ -18,7 +18,7 @@ Esta guía describe los pasos que debes ejecutar con tus propias credenciales. E
    npx supabase db push
    ```
 
-5. Comprueba en `Database → Tables` que existen `focus_settings`, `focus_sessions` y `focus_distractions`, con RLS activo. Comprueba en `Database → Publications` que `supabase_realtime` incluye las dos tablas de sesiones y distracciones.
+5. Comprueba en `Database → Tables` que existen `focus_settings`, `focus_sessions`, `focus_distractions` y `focus_tags`, con RLS activo. Comprueba en `Database → Publications` que `supabase_realtime` incluye `focus_sessions`, `focus_distractions` y `focus_tags`. Verifica también las RPCs nuevas (`focus_delete_session`, `focus_save_settings` extendida, `focus_start_session` con `p_tag_id`).
 6. Copia la **Project URL** y la **publishable key** (`sb_publishable_...`) desde `Project Settings → API Keys`.
 
 > Las tablas usan prefijo `focus_` y comparten `auth.users` con la otra app. No actives esquemas adicionales en PostgREST sin coordinar ambos proyectos.
@@ -36,7 +36,7 @@ Esta guía describe los pasos que debes ejecutar con tus propias credenciales. E
    | `NEXT_PUBLIC_COOKIE_DOMAIN` | Vacío mientras uses `*.vercel.app`. |
 
 3. Despliega. No hace falta configurar comandos de build: Vercel usa `npm run build`.
-4. Abre la URL desplegada, registra una cuenta, confirma el correo y comprueba: inicio/pausa/detención, registro de distracción, panel, tendencia y CSV.
+4. Abre la URL desplegada, registra una cuenta, confirma el correo y comprueba: inicio/pausa/detención, registro de distracción, etiquetas, panel, tendencia, exportación CSV por rango, meta/racha y borrado de sesión.
 
 ## 3. Verificación antes de desplegar
 
@@ -49,7 +49,10 @@ npm run test:db
 npm run build
 npx playwright test
 openspec validate add-web-focus-timer --strict
+openspec validate enhance-focus-productivity --strict
 ```
+
+> Nota: en entornos sin Docker, `npx supabase test db` quedará bloqueado; documenta el bloqueo y ejecuta el resto de checks.
 
 ## 4. SSO futuro
 

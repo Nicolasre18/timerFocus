@@ -55,6 +55,21 @@ Copia `.env.example`. Nunca añadas la clave secreta de Supabase: todas las tabl
 
 Consulta [`docs/deployment.md`](docs/deployment.md). Resumen: crear/enlazar el proyecto Supabase compartido, aplicar migraciones, configurar Site URL y redirect URLs, definir las variables en Vercel y desplegar.
 
+## Novedades (enhance-focus-productivity)
+
+- Ciclos con descanso largo configurable y encadenado automático.
+- Meta diaria, racha y resumen por etiqueta en el panel.
+- Etiquetas por sesión (`focus_tags`) asignables al iniciar enfoque.
+- Historial filtrable/paginado, borrado de sesión con confirmación y export CSV por rango.
+- PWA mínima (manifest + icono) y mejoras de accesibilidad/atajos/modo inmersión.
+
+## Limitaciones conocidas
+
+- El MVP no observa la ventana activa, no bloquea aplicaciones, no importa `focus.db` ni tiene SSO activo todavía.
+- La cookie compartida para SSO requiere un dominio padre propio; en `*.vercel.app` la sesión no se comparte entre apps.
+- Las notificaciones nativas dependen del soporte del navegador; siempre hay banner y sonido.
+- En este entorno no se pudo ejecutar `npx supabase test db` por falta de Docker; los tests pgTAP del cambio están escritos para ejecutarse con Supabase local.
+
 ## Fuera de alcance
 
-Seguimiento de ventana activa, bloqueo de apps, bandeja, atajo global, arranque con Windows, pausa por inactividad, reglas automáticas, importación de `focus.db`, PWA/offline, login con Google, borrado de cuenta y SSO activo mientras se usen dominios `*.vercel.app`.
+Seguimiento de ventana activa, bloqueo de apps, bandeja, atajo global, arranque con Windows, pausa por inactividad, reglas automáticas, importación de `focus.db`, offline completo, login con Google, borrado de cuenta y SSO activo mientras se usen dominios `*.vercel.app`.

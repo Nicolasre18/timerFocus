@@ -5,10 +5,22 @@ export interface FocusSettings {
   user_id: string;
   focus_minutes: number;
   break_minutes: number;
+  long_break_minutes: number;
+  cycles_before_long_break: number;
+  daily_goal_minutes: number;
   sound_enabled: boolean;
+  sound_name: string;
   auto_start_break: boolean;
   timezone: string;
   updated_at: string;
+}
+
+export interface FocusTag {
+  id: string;
+  user_id: string;
+  name: string;
+  created_at?: string;
+  updated_at?: string;
 }
 
 /** Los tipos de Supabase exigen objetos anónimos, no interfaces, en `Row`. */
@@ -47,12 +59,18 @@ export type Database = {
         Update: Row<Partial<Distraction>>;
         Relationships: [];
       };
+      focus_tags: {
+        Row: Row<FocusTag>;
+        Insert: Row<Partial<FocusTag> & { user_id: string; name: string }>;
+        Update: Row<Partial<FocusTag>>;
+        Relationships: [];
+      };
     };
     Views: Record<string, never>;
     Functions: {
       focus_settle_expired: { Args: { p_now?: string }; Returns: Session[] };
       focus_start_session: {
-        Args: { p_kind: string; p_planned_seconds: number; p_now?: string };
+        Args: { p_kind: string; p_planned_seconds: number; p_tag_id?: string | null; p_now?: string };
         Returns: Session | null;
       };
       focus_pause_session: { Args: { p_now?: string }; Returns: Session | null };
@@ -67,13 +85,18 @@ export type Database = {
         Args: {
           p_focus_minutes: number;
           p_break_minutes: number;
+          p_long_break_minutes: number;
+          p_cycles_before_long_break: number;
+          p_daily_goal_minutes: number;
           p_sound_enabled: boolean;
+          p_sound_name: string;
           p_auto_start_break: boolean;
           p_timezone: string;
         };
         Returns: FocusSettings | null;
       };
       focus_delete_history: { Args: Record<string, never>; Returns: undefined };
+      focus_delete_session: { Args: { p_session_id: string }; Returns: boolean };
     };
     Enums: Record<string, never>;
     CompositeTypes: Record<string, never>;

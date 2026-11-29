@@ -10,6 +10,7 @@ export const CSV_HEADERS = [
   "minutos_planificados",
   "minutos_pausados",
   "estado",
+  "etiqueta",
   "distracciones",
 ];
 
@@ -26,23 +27,42 @@ export function sessionsToCsv(
   sessions: Session[],
   distractions: Distraction[],
   timeZone: string,
-  day?: string,
+  options?: { day?: string; tagNames?: Record<string, string> },
 ): string {
   const rows = sessions.map((session) => {
     const labels = distractions
       .filter((distraction) => distraction.session_id === session.id)
       .map((distraction) => distraction.label)
       .join(" | ");
+    const tagName = session.tag_id ? options?.tagNames?.[session.tag_id] ?? "" : "";
     return [
-      day ?? localDayKey(session.started_at, timeZone),
+      options?.day ?? localDayKey(session.started_at, timeZone),
       session.kind === "focus" ? "enfoque" : "descanso",
       parseInstant(session.started_at).toISOString(),
       session.ended_at ? parseInstant(session.ended_at).toISOString() : "",
       (session.planned_seconds / 60).toFixed(2),
       (session.paused_seconds / 60).toFixed(2),
       session.status,
+      tagName,
       labels,
     ];
   });
   return buildCsv(rows);
+}
+
+export function sessionsToCsvRange(
+  sessions: Session[],
+  distractions: Distraction[],
+  timeZone: string,
+  from: string,
+  to: string,
+  tagNames?: Record<string, string>,
+): string {
+  const start = from <= to ? from : to;
+  const end = from <= to ? to : from;
+  const inRange = sessions.filter((session) => {
+    const day = localDayKey(session.started_at, timeZone);
+    return day >= start && day <= end;
+  });
+  return sessionsToCsv(inRange, distractions, timeZone, { tagNames });
 }

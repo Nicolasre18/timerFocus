@@ -14,6 +14,7 @@ export interface Session {
   /** Historial de pausas; `end` es null mientras la sesión sigue pausada. */
   pause_periods?: Array<{ start: string; end: string | null }> | null;
   ended_at: string | null;
+  tag_id?: string | null;
   created_at?: string;
   updated_at?: string;
 }

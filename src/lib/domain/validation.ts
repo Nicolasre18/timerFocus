@@ -6,6 +6,14 @@ export function parseMinutes(value: unknown, max: number): number | null {
   return minutes >= 1 && minutes <= max ? minutes : null;
 }
 
+export function parseIntRange(value: unknown, min: number, max: number): number | null {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const text = String(value).trim();
+  if (!/^\d+$/.test(text)) return null;
+  const parsed = Number(text);
+  return parsed >= min && parsed <= max ? parsed : null;
+}
+
 export function normalizeLabel(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const label = value.trim();
