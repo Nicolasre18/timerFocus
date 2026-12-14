@@ -1,6 +1,6 @@
 import { addDays, format, parseISO } from "date-fns";
 
-import { aggregateDay, type DailyMetrics, type Distraction } from "./metrics";
+import { aggregateDays, type DailyMetrics, type Distraction } from "./metrics";
 import type { Session } from "./session";
 
 export function goalProgress(metrics: Pick<DailyMetrics, "focusSeconds">, dailyGoalMinutes: number) {
@@ -23,25 +23,9 @@ export function calculateStreak(
   now: Date = new Date(),
 ): number {
   if (days.length === 0 || dailyGoalMinutes <= 0) return 0;
-  const sorted = days.slice().sort();
-  const today = sorted[sorted.length - 1];
-  let streak = 0;
-  let cursor = today;
-
-  for (let i = 0; i < 366; i += 1) {
-    if (!sorted.includes(cursor)) {
-      const metrics = aggregateDay(cursor, sessions, distractions, timeZone, now);
-      if (!goalProgress(metrics, dailyGoalMinutes).completed) break;
-      streak += 1;
-      cursor = format(addDays(parseISO(cursor), -1), "yyyy-MM-dd");
-      continue;
-    }
-    const metrics = aggregateDay(cursor, sessions, distractions, timeZone, now);
-    if (!goalProgress(metrics, dailyGoalMinutes).completed) break;
-    streak += 1;
-    const previous = format(addDays(parseISO(cursor), -1), "yyyy-MM-dd");
-    cursor = previous;
-  }
-
-  return streak;
+  const today = parseISO(days.reduce((latest, day) => day > latest ? day : latest));
+  const streakDays = Array.from({ length: 366 }, (_, index) => format(addDays(today, -index), "yyyy-MM-dd"));
+  const metrics = aggregateDays(streakDays, sessions, distractions, timeZone, now);
+  const firstIncomplete = metrics.findIndex((day) => !goalProgress(day, dailyGoalMinutes).completed);
+  return firstIncomplete === -1 ? metrics.length : firstIncomplete;
 }

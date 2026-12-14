@@ -1,27 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useRemainingSeconds } from "@/components/focus/useRemainingSeconds";
+import { formatClock, type Session } from "@/lib/domain/session";
 
-import { formatClock, remainingSeconds, type Session } from "@/lib/domain/session";
-
-export function SessionPill({ session }: { session: Session | null }) {
-  const [now, setNow] = useState(() => new Date());
-
-  useEffect(() => {
-    if (!session) return;
-    const timer = window.setInterval(() => setNow(new Date()), 1000);
-    const onVisible = () => setNow(new Date());
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [session]);
-
-  if (!session) return null;
-
-  const remaining = remainingSeconds(session, now);
+export function SessionPill({ session, renderedAt }: { session: Session; renderedAt: number }) {
+  const remaining = useRemainingSeconds(session, 0, renderedAt);
   const label = session.kind === "focus" ? "Enfoque" : "Descanso";
   const paused = session.status === "paused";
 

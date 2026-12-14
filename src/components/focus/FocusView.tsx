@@ -1,10 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 
 import {
-  completeSessionAction,
   createTagAction,
   logDistractionAction,
   pauseSessionAction,
@@ -15,142 +14,175 @@ import {
   type ActionResult,
 } from "@/app/actions/session";
 import { Dial } from "@/components/focus/Dial";
+import { useRemainingSeconds } from "@/components/focus/useRemainingSeconds";
 import { Button } from "@/components/ui/Button";
-import { Panel } from "@/components/ui/Panel";
-import type { FocusSettings, FocusTag } from "@/lib/database.types";
-import { getCycleState } from "@/lib/domain/cycles";
-import type { Distraction } from "@/lib/domain/metrics";
-import { formatClock, remainingSeconds, type Session } from "@/lib/domain/session";
+import type { getTimerData } from "@/lib/data";
+import { formatClock, type Session } from "@/lib/domain/session";
 import { announce, requestNotificationPermission } from "@/lib/notifications";
 import { createClient } from "@/lib/supabase/client";
 
-export function FocusView({
-  userId,
-  settings,
-  sessions,
-  distractions,
-  activeSession,
-  tags,
+const immersiveKey = "focus-immersive";
+const immersiveEvent = "focus-immersive-change";
+const fieldClass = "min-w-0 rounded-lg border border-white/15 bg-graphite px-3 py-2.5 text-sm text-ink";
+
+function subscribeToImmersion(notify: () => void) {
+  window.addEventListener(immersiveEvent, notify);
+  window.addEventListener("storage", notify);
+  return () => {
+    window.removeEventListener(immersiveEvent, notify);
+    window.removeEventListener("storage", notify);
+  };
+}
+
+function TimerDial({
+  session, fallback, renderedAt, completed, onElapsed,
 }: {
-  userId: string;
-  settings: FocusSettings;
-  sessions: Session[];
-  distractions: Distraction[];
-  activeSession: Session | null;
-  tags: FocusTag[];
+  session: Session | null;
+  fallback: number;
+  renderedAt: number;
+  completed: boolean;
+  onElapsed: (kind: Session["kind"]) => void;
 }) {
+  const remaining = useRemainingSeconds(session, fallback, renderedAt);
+  const running = session?.status === "active";
+  const expiredId = useRef<string | null>(null);
+
+  useEffect(() => {
+    document.title = running ? `${formatClock(remaining)} · Focus Timer` : "Focus Timer";
+    return () => { document.title = "Focus Timer"; };
+  }, [remaining, running]);
+
+  useEffect(() => {
+    if (!running || remaining > 0 || expiredId.current === session.id) return;
+    expiredId.current = session.id;
+    onElapsed(session.kind);
+  }, [running, remaining, session, onElapsed]);
+
+  const state = completed ? "completed" : running ? "active" : session ? "paused" : "idle";
+  return (
+    <Dial
+      time={formatClock(completed ? 0 : remaining)}
+      progress={completed ? 0 : remaining / (session?.planned_seconds ?? fallback)}
+      label={completed ? "Bloque completado" : running ? "Tiempo restante" : session ? "En pausa" : "Duración de enfoque"}
+      kind={session?.kind ?? "idle"}
+      state={state}
+    />
+  );
+}
+
+export function FocusView({
+  userId, settings, distractions, activeSession: session, tags, lastSession, completedFocus, renderedAt,
+}: Awaited<ReturnType<typeof getTimerData>> & { renderedAt: number }) {
   const router = useRouter();
-  const session = activeSession;
-  const sessionDistractions = distractions.filter((item) => item.session_id === activeSession?.id);
-  const [now, setNow] = useState(() => new Date());
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [showDistraction, setShowDistraction] = useState(false);
+  const [distractionSession, setDistractionSession] = useState<string | null>(null);
+  const distractionInput = useRef<HTMLInputElement>(null);
   const [label, setLabel] = useState("");
   const [selectedTag, setSelectedTag] = useState("");
   const [newTag, setNewTag] = useState("");
-  const [immersive, setImmersive] = useState(() => {
-    if (typeof window === "undefined") return false;
-    return window.localStorage.getItem("focus-immersive") === "1";
+  const [showTagForm, setShowTagForm] = useState(false);
+  const [completed, setCompleted] = useState(false);
+  const [completionError, setCompletionError] = useState(false);
+  const completing = useRef(false);
+  const completionTimeout = useRef<number | undefined>(undefined);
+  const immersive = useSyncExternalStore(
+    subscribeToImmersion,
+    () => window.localStorage.getItem(immersiveKey) === "1",
+    () => false,
+  );
+
+  const distractionTarget = session?.kind === "focus" && session.status === "active" ? session.id : null;
+  const showDistraction = distractionTarget !== null && distractionSession === distractionTarget;
+  const currentTag = tags.find((tag) => tag.id === session?.tag_id)?.name;
+  const cycleTotal = settings.cycles_before_long_break;
+  const nextLongBreak = completedFocus >= cycleTotal;
+  const currentCycle = Math.min(completedFocus + 1, cycleTotal);
+  const nextBreakMinutes = nextLongBreak ? settings.long_break_minutes : settings.break_minutes;
+  const dateTime = new Intl.DateTimeFormat("es", {
+    timeZone: settings.timezone, dateStyle: "medium", timeStyle: "short",
   });
-  const [completedFlash, setCompletedFlash] = useState(false);
-  const completedRef = useRef(false);
-
-  useEffect(() => {
-    window.localStorage.setItem("focus-immersive", immersive ? "1" : "0");
-  }, [immersive]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(new Date()), 250);
-    const onVisible = () => setNow(new Date());
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    void settleExpiredAction().then((result) => {
-      if (!active) return;
-      if (result.ok && result.data > 0) {
-        setNotice("Había un bloque vencido: se marcó como completado.");
-        announce("Bloque vencido", "El bloque terminó mientras no estabas en la página.", settings.sound_enabled, settings.sound_name);
-      }
-      router.refresh();
-    });
-    return () => {
-      active = false;
-    };
-  }, [router, settings.sound_enabled, settings.sound_name]);
+  const clockTime = new Intl.DateTimeFormat("es", {
+    timeZone: settings.timezone, hour: "2-digit", minute: "2-digit",
+  });
 
   useEffect(() => {
     const supabase = createClient();
+    const refresh = () => router.refresh();
+    const filter = `user_id=eq.${userId}`;
     const channel = supabase
       .channel(`focus-${userId}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "focus_sessions", filter: `user_id=eq.${userId}` }, () => router.refresh())
-      .on("postgres_changes", { event: "*", schema: "public", table: "focus_distractions", filter: `user_id=eq.${userId}` }, () => router.refresh())
-      .on("postgres_changes", { event: "*", schema: "public", table: "focus_tags", filter: `user_id=eq.${userId}` }, () => router.refresh())
+      .on("postgres_changes", { event: "*", schema: "public", table: "focus_sessions", filter }, refresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "focus_distractions", filter }, refresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "focus_tags", filter }, refresh)
       .subscribe();
-    return () => {
-      void supabase.removeChannel(channel);
-    };
+    return () => { void supabase.removeChannel(channel); };
   }, [router, userId]);
 
-  const remaining = session ? remainingSeconds(session, now) : settings.focus_minutes * 60;
-  const kind = session?.kind ?? "idle";
-  const total = session?.planned_seconds ?? settings.focus_minutes * 60;
-  const canRegisterDistraction = session?.kind === "focus" && session.status === "active";
-  const cycle = useMemo(() => getCycleState(sessions, {
-    cyclesBeforeLongBreak: settings.cycles_before_long_break,
-    longBreakMinutes: settings.long_break_minutes,
-    breakMinutes: settings.break_minutes,
-  }), [sessions, settings.break_minutes, settings.cycles_before_long_break, settings.long_break_minutes]);
-
   useEffect(() => {
-    document.title = session && session.status === "active" ? `${formatClock(remaining)} · Focus Timer` : "Focus Timer";
-  }, [remaining, session]);
+    if (showDistraction) distractionInput.current?.focus();
+  }, [showDistraction]);
 
-  useEffect(() => {
-    if (!session || session.status !== "active" || remaining > 0 || completedRef.current) {
-      if (remaining > 0) completedRef.current = false;
-      return;
-    }
-    completedRef.current = true;
-    setCompletedFlash(true);
-    void completeSessionAction().then((result) => {
-      if (result.ok) {
-        const body = session.kind === "focus" ? "Terminó el enfoque." : "Terminó el descanso.";
-        setNotice(body);
-        announce("Bloque completado", body, settings.sound_enabled, settings.sound_name);
-        router.refresh();
-        window.setTimeout(() => setCompletedFlash(false), 1800);
-      } else {
-        completedRef.current = false;
-        setCompletedFlash(false);
+  useEffect(() => () => window.clearTimeout(completionTimeout.current), []);
+
+  const finish = useCallback(async (kind: Session["kind"]) => {
+    if (completing.current) return;
+    completing.current = true;
+    setCompletionError(false);
+    try {
+      const result = await settleExpiredAction();
+      if (!result.ok) {
+        setCompletionError(true);
+        return;
       }
-    });
-  }, [remaining, router, session, settings.sound_enabled, settings.sound_name]);
+      if (result.data > 0) {
+        const message = kind === "focus" ? "Terminó el enfoque." : "Terminó el descanso.";
+        setCompleted(true);
+        setNotice(message);
+        announce("Bloque completado", message, settings.sound_enabled, settings.sound_name);
+        window.clearTimeout(completionTimeout.current);
+        completionTimeout.current = window.setTimeout(() => setCompleted(false), 1800);
+      }
+      if (result.data === 0) router.refresh();
+    } catch {
+      setCompletionError(true);
+    } finally {
+      completing.current = false;
+    }
+  }, [router, settings.sound_enabled, settings.sound_name]);
 
-  const run = useCallback(async (action: () => Promise<ActionResult>, success?: string) => {
+  const run = useCallback(async <T,>(action: () => Promise<ActionResult<T>>, message?: string) => {
+    if (busyRef.current) return null;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
-    const result = await action();
-    setBusy(false);
-    if (!result.ok) {
-      setError(result.error);
-      return false;
+    setNotice(null);
+    try {
+      const result = await action();
+      if (!result.ok) {
+        setError(result.error);
+        return null;
+      }
+      if (message) setNotice(message);
+      return result;
+    } catch {
+      setError("No se pudo completar la acción. Inténtalo de nuevo.");
+      return null;
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
     }
-    if (success) setNotice(success);
-    router.refresh();
-    return true;
-  }, [router]);
+  }, []);
 
-  const start = useCallback((nextKind: "focus" | "break") => {
+  const start = useCallback((kind: Session["kind"]) => {
+    if (busyRef.current) return;
     requestNotificationPermission();
-    void run(() => startSessionAction(nextKind, nextKind === "focus" ? selectedTag || null : null), nextKind === "focus" ? "Enfoque iniciado." : "Descanso iniciado.");
+    void run(
+      () => startSessionAction(kind, kind === "focus" ? selectedTag || null : null),
+      kind === "focus" ? "Enfoque iniciado." : "Descanso iniciado.",
+    );
   }, [run, selectedTag]);
 
   const togglePause = useCallback(() => {
@@ -158,170 +190,195 @@ export function FocusView({
     if (session?.status === "paused") void run(resumeSessionAction, "Sesión reanudada.");
   }, [run, session?.status]);
 
+  const openDistraction = useCallback(() => {
+    if (!distractionTarget) return;
+    setLabel("");
+    setDistractionSession(distractionTarget);
+  }, [distractionTarget]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      const tag = target?.tagName?.toLowerCase();
-      if (tag === "input" || tag === "textarea" || tag === "select" || target?.isContentEditable) return;
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
-      if (event.code === "Space") {
+      const element = event.target;
+      if (element instanceof HTMLElement &&
+        (element.isContentEditable || element.closest("input, textarea, select"))) return;
+      if (event.defaultPrevented || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.code === "Space" && session &&
+        !(element instanceof HTMLElement && element.closest("button, a, summary"))) {
         event.preventDefault();
         togglePause();
       }
-      if (event.key.toLowerCase() === "s" && !session) {
-        event.preventDefault();
-        start("focus");
-      }
-      if (event.key.toLowerCase() === "d" && canRegisterDistraction) {
-        event.preventDefault();
-        setShowDistraction(true);
-      }
+      if (event.key.toLowerCase() === "s" && !session) start("focus");
+      if (event.key.toLowerCase() === "d" && distractionTarget && !showDistraction) openDistraction();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [canRegisterDistraction, session, start, togglePause]);
+  }, [distractionTarget, session, start, togglePause, showDistraction, openDistraction]);
 
-  const submitDistraction = (event: React.FormEvent) => {
+  async function submitDistraction(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const value = label.trim();
-    if (!value || value.length > 80) {
-      setError("Escribe una etiqueta de hasta 80 caracteres.");
-      return;
+    if (!value) return;
+    if (await run(() => logDistractionAction(value), "Distracción registrada.")) {
+      setLabel("");
+      setDistractionSession(null);
     }
-    void run(() => logDistractionAction(value), "Distracción registrada.").then((ok) => {
-      if (ok) {
-        setLabel("");
-        setShowDistraction(false);
-      }
-    });
-  };
+  }
 
-  const addTag = async () => {
+  async function submitTag(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
     const name = newTag.trim();
     if (!name) return;
-    setBusy(true);
-    const result = await createTagAction(name);
-    setBusy(false);
-    if (!result.ok) { setError(result.error); return; }
-    setSelectedTag(result.data.id);
-    setNewTag("");
-    router.refresh();
-  };
-
-  const dialState = completedFlash ? "completed" : session?.status === "paused" ? "paused" : session?.status === "active" ? "active" : "idle";
-  const lastSession = sessions.find((item) => item.status === "completed" || item.status === "stopped");
-  const currentTag = tags.find((t) => t.id === session?.tag_id)?.name;
+    const result = await run(() => createTagAction(name), "Etiqueta creada.");
+    if (result) {
+      setSelectedTag(result.data.id);
+      setNewTag("");
+      setShowTagForm(false);
+    }
+  }
 
   return (
-    <div className={`mx-auto grid max-w-5xl gap-8 px-4 py-8 lg:grid-cols-[minmax(0,1fr)_320px] lg:py-12 ${immersive ? "max-w-3xl lg:grid-cols-1" : ""}`}>
-      <section className="rounded-2xl border border-surface-2 bg-surface p-6 shadow-xl sm:p-8">
-        <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <p className="text-xs uppercase tracking-[0.3em] text-muted">Sesión {session?.kind === "focus" ? `· Ciclo ${cycle.currentCycle} de ${settings.cycles_before_long_break}` : ""}</p>
-            <h1 className="text-4xl uppercase">
-              {session?.kind === "focus" ? "Enfoque" : session?.kind === "break" ? "Descanso" : "Listo para empezar"}
+    <main
+      data-focus-immersive={immersive ? "" : undefined}
+      className={`mx-auto grid gap-5 px-4 pt-5 pb-28 sm:px-6 sm:py-10 ${immersive ? "max-w-3xl" : "max-w-6xl lg:grid-cols-[minmax(0,1fr)_18rem]"}`}
+    >
+      <section className="relative min-w-0 rounded-[1.75rem] border border-white/10 bg-surface p-4 sm:p-8">
+        <header className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0">
+            <h1 className="text-3xl font-semibold leading-tight sm:text-4xl">
+              {session?.kind === "break" ? "Descanso" : "Enfoque"}
             </h1>
-            {currentTag && <p className="text-sm text-amber">{currentTag}</p>}
+            {currentTag && <p className="mt-1 break-words text-sm text-amber">{currentTag}</p>}
           </div>
-          <div className="flex items-center gap-2">
-            <span className="rounded-full border border-surface-2 px-3 py-1 text-xs uppercase tracking-widest text-muted">
-              {session?.status === "paused" ? "En pausa" : session?.status === "active" ? "En curso" : "Sin sesión"}
-            </span>
-            <Button variant="ghost" onClick={() => setImmersive((v) => !v)} aria-pressed={immersive}>
-              {immersive ? "Salir de inmersión" : "Modo inmersión"}
-            </Button>
+          <Button
+            variant="ghost"
+            className="min-h-11"
+            aria-pressed={immersive}
+            onClick={() => {
+              window.localStorage.setItem(immersiveKey, immersive ? "0" : "1");
+              window.dispatchEvent(new Event(immersiveEvent));
+            }}
+          >
+            {immersive ? "Salir de inmersión" : "Modo inmersión"}
+          </Button>
+        </header>
+
+        <div className="mt-4 sm:mt-6">
+          <TimerDial session={session} fallback={settings.focus_minutes * 60} renderedAt={renderedAt} completed={completed} onElapsed={finish} />
+        </div>
+
+        <div className="fixed inset-x-0 bottom-0 z-20 border-t border-white/10 bg-graphite/95 px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur sm:static sm:mt-5 sm:border-0 sm:bg-transparent sm:p-0">
+          <div className="mx-auto flex max-w-md justify-center gap-2 max-sm:[&>button]:flex-1 max-sm:[&>button]:px-2! max-sm:[&>button]:text-sm! sm:gap-3">
+            {session ? (
+              <>
+                <Button className="min-h-11 grow sm:grow-0" disabled={busy} onClick={togglePause}>
+                  {session.status === "paused" ? "Reanudar" : "Pausar"}
+                </Button>
+                <Button variant="secondary" className="min-h-11 grow sm:grow-0" disabled={busy} onClick={() => void run(stopSessionAction, "Sesión detenida.")}>
+                  Detener
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button className="min-h-11 grow sm:grow-0" disabled={busy} onClick={() => start("focus")}>
+                  Iniciar enfoque
+                </Button>
+                <Button variant="secondary" className="min-h-11 grow sm:grow-0" disabled={busy} onClick={() => start("break")}>
+                  Descanso <span className="ml-1 text-muted">· {nextBreakMinutes} min</span>
+                </Button>
+              </>
+            )}
           </div>
         </div>
 
-        <Dial progress={total > 0 ? remaining / total : 0} time={formatClock(remaining)} label={session?.status === "paused" ? "Pausado" : "Restante"} kind={kind} state={dialState} />
-
         {!session && (
-          <div className="mt-6 space-y-3 max-w-md mx-auto">
-            <label className="block text-sm text-muted">
-              Etiqueta (opcional)
-              <div className="mt-1 flex gap-2">
-                <select value={selectedTag} onChange={(e) => setSelectedTag(e.target.value)} className="w-full rounded-lg border border-surface-2 bg-graphite px-3 py-2 text-sm text-ink">
-                  <option value="">Sin etiqueta</option>
-                  {tags.map((tag) => <option key={tag.id} value={tag.id}>{tag.name}</option>)}
-                </select>
-              </div>
-            </label>
-            <div className="flex gap-2">
-              <input aria-label="Nueva etiqueta" value={newTag} onChange={(e) => setNewTag(e.target.value)} maxLength={80} placeholder="Nueva etiqueta" className="w-full rounded-lg border border-surface-2 bg-graphite px-3 py-2 text-sm" />
-              <Button variant="secondary" onClick={() => void addTag()} disabled={busy || !newTag.trim()}>Crear</Button>
+          <div className="mx-auto mt-5 max-w-sm border-t border-white/10 pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-x-2">
+              <label htmlFor="focus-tag" className="text-sm text-muted">Etiqueta opcional</label>
+              <Button variant="ghost" className="min-h-11" aria-expanded={showTagForm} onClick={() => setShowTagForm((open) => !open)}>
+                {showTagForm ? "Cancelar" : "Crear etiqueta"}
+              </Button>
             </div>
+            <select id="focus-tag" value={selectedTag} onChange={(event) => setSelectedTag(event.target.value)} className={`w-full ${fieldClass}`}>
+              <option value="">Sin etiqueta</option>
+              {tags.map((tag) => <option key={tag.id} value={tag.id}>{tag.name}</option>)}
+            </select>
+            {showTagForm && (
+              <form onSubmit={submitTag} className="mt-2 flex gap-2">
+                <input aria-label="Nueva etiqueta" value={newTag} onChange={(event) => setNewTag(event.target.value)} maxLength={80} placeholder="Ej. Estudio" className={`flex-1 ${fieldClass}`} />
+                <Button type="submit" disabled={busy || !newTag.trim()}>Guardar</Button>
+              </form>
+            )}
           </div>
         )}
 
-        <div className="mt-8 hidden sm:flex flex-wrap justify-center gap-3">
-          {!session && (
-            <>
-              <Button disabled={busy} onClick={() => start("focus")}>Iniciar enfoque</Button>
-              <Button variant="secondary" disabled={busy} onClick={() => start("break")}>Iniciar descanso</Button>
-            </>
-          )}
-          {session?.status === "active" && <Button disabled={busy} onClick={() => void run(pauseSessionAction, "Sesión pausada.")}>Pausar</Button>}
-          {session?.status === "paused" && <Button disabled={busy} onClick={() => void run(resumeSessionAction, "Sesión reanudada.")}>Reanudar</Button>}
-          {session && <Button variant="secondary" disabled={busy} onClick={() => void run(stopSessionAction, "Sesión detenida.")}>Detener</Button>}
-        </div>
+        {distractionTarget && (
+          <div className="mx-auto mt-3 max-w-sm text-center">
+            <Button variant="ghost" className="min-h-11" aria-expanded={showDistraction} onClick={showDistraction ? () => setDistractionSession(null) : openDistraction}>
+              {showDistraction ? "Cancelar distracción" : "Me distraje"}
+            </Button>
+            {showDistraction && (
+              <form onSubmit={submitDistraction} className="flex flex-wrap gap-2 text-left">
+                <label className="w-full text-sm text-muted" htmlFor="distraction-label">¿Qué te distrajo?</label>
+                <input id="distraction-label" ref={distractionInput} value={label} onChange={(event) => setLabel(event.target.value)} maxLength={80} placeholder="Ej. Mensajería" className={`flex-1 ${fieldClass}`} />
+                <Button type="submit" disabled={busy || !label.trim()}>Guardar</Button>
+              </form>
+            )}
+          </div>
+        )}
 
-        <p className="mt-4 text-center text-xs text-muted hidden sm:block">Atajos: Espacio pausa/reanuda · S inicia enfoque · D registra distracción</p>
-        <div className="sr-only" aria-live="polite">{notice ?? error ?? ""}</div>
-        {notice && <p className="mt-6 text-center text-sm text-teal">{notice}</p>}
-        {error && <p role="alert" className="mt-6 text-center text-sm text-alert">{error}</p>}
+        {!immersive && <p className="mt-5 hidden text-center text-xs text-muted sm:block">Espacio · Pausar o reanudar  S · Iniciar  D · Registrar distracción</p>}
+        <p role="status" className={notice ? "mt-3 text-center text-sm text-[#a1d7c4]" : "sr-only"}>{notice}</p>
+        {error && <p role="alert" className="mt-3 text-center text-sm text-[#ffab99]">{error}</p>}
+        {completionError && session?.status === "active" && (
+          <div className="mt-3 text-center">
+            <p role="alert" className="text-sm text-[#ffab99]">No se pudo cerrar el bloque.</p>
+            <Button variant="ghost" onClick={() => void finish(session.kind)}>Reintentar</Button>
+          </div>
+        )}
       </section>
 
       {!immersive && (
-        <aside className="space-y-6">
-          <Panel>
-            <h2 className="text-2xl uppercase">Distracciones</h2>
-            <p className="mt-1 text-xs text-muted">Solo durante un enfoque activo.</p>
-            {canRegisterDistraction && (
-              <Button variant="secondary" className="mt-4 w-full" onClick={() => setShowDistraction((open) => !open)}>Me distraje</Button>
-            )}
-            {showDistraction && canRegisterDistraction && (
-              <form onSubmit={submitDistraction} className="mt-3 space-y-2">
-                <input aria-label="Etiqueta de la distracción" maxLength={80} value={label} onChange={(event) => setLabel(event.target.value)} placeholder="Ej. Mensajería" className="w-full rounded-lg border border-surface-2 bg-graphite px-3 py-2 text-sm" />
-                <Button type="submit" disabled={busy} className="w-full">Guardar</Button>
-              </form>
-            )}
-            <ul className="mt-4 space-y-2 text-sm">
-              {sessionDistractions.map((item) => (
-                <li key={item.id} className="flex justify-between gap-2 border-b border-surface-2 pb-2">
-                  <span>{item.label}</span>
-                  <time className="text-muted">{new Date(item.occurred_at).toLocaleTimeString("es", { hour: "2-digit", minute: "2-digit" })}</time>
-                </li>
+        <aside className="grid content-start gap-4 sm:grid-cols-2 lg:grid-cols-1">
+          <section className="min-w-0 rounded-2xl border border-white/10 bg-surface p-5">
+            <h2 className="text-xl font-semibold">Ciclo de enfoque</h2>
+            <div className="my-3 flex gap-1.5" aria-hidden="true">
+              {Array.from({ length: cycleTotal }, (_, index) => (
+                <span key={index} className={`h-2 min-w-0 flex-1 rounded-full ${index < completedFocus ? "bg-amber" : index + 1 === currentCycle && session?.kind === "focus" ? "bg-amber/45" : "bg-white/10"}`} />
               ))}
-              {sessionDistractions.length === 0 && <li className="text-muted">Sin distracciones registradas.</li>}
-            </ul>
-          </Panel>
+            </div>
+            <p className="text-sm text-ink">{completedFocus} de {cycleTotal} bloques completados</p>
+            <p className="mt-1 text-sm text-muted">Próximo descanso{nextLongBreak ? " largo" : ""} · {nextBreakMinutes} min</p>
+          </section>
 
-          <Panel>
-            <h2 className="text-2xl uppercase">Último bloque</h2>
+          <section className="min-w-0 rounded-2xl border border-white/10 bg-surface p-5">
+            <h2 className="text-xl font-semibold">Último bloque</h2>
             {lastSession ? (
-              <dl className="mt-3 space-y-2 text-sm">
-                <div className="flex justify-between"><dt className="text-muted">Tipo</dt><dd>{lastSession.kind === "focus" ? "Enfoque" : "Descanso"}</dd></div>
-                <div className="flex justify-between"><dt className="text-muted">Estado</dt><dd>{lastSession.status === "completed" ? "Completado" : "Detenido"}</dd></div>
-                <div className="flex justify-between"><dt className="text-muted">Inicio</dt><dd>{new Date(lastSession.started_at).toLocaleString("es")}</dd></div>
-              </dl>
-            ) : (
-              <p className="mt-3 text-sm text-muted">Todavía no hay sesiones.</p>
-            )}
-          </Panel>
+              <>
+                <p className="mt-2 text-sm text-ink">
+                  {lastSession.kind === "focus" ? "Enfoque" : "Descanso"} · {lastSession.status === "completed" ? "Completado" : "Detenido"}
+                </p>
+                <time dateTime={lastSession.started_at} className="mt-1 block text-sm text-muted">{dateTime.format(new Date(lastSession.started_at))}</time>
+              </>
+            ) : <p className="mt-2 text-sm text-muted">Todavía no hay sesiones.</p>}
+          </section>
+
+          {session?.kind === "focus" && (
+            <section className="min-w-0 rounded-2xl border border-white/10 bg-surface p-5">
+              <h2 className="text-xl font-semibold">Distracciones</h2>
+              {distractions.length ? (
+                <ul className="mt-2 divide-y divide-white/10">
+                  {distractions.map((item) => (
+                    <li key={item.id} className="flex items-start justify-between gap-2 py-2 text-sm">
+                      <span className="min-w-0 break-words">{item.label}</span>
+                      <time dateTime={item.occurred_at} className="shrink-0 text-muted">{clockTime.format(new Date(item.occurred_at))}</time>
+                    </li>
+                  ))}
+                </ul>
+              ) : <p className="mt-2 text-sm text-muted">Sin distracciones registradas.</p>}
+            </section>
+          )}
         </aside>
       )}
-
-      <div className="sm:hidden fixed inset-x-0 bottom-0 z-40 border-t border-surface-2 bg-surface/95 backdrop-blur p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
-        <div className="mx-auto flex max-w-5xl gap-2">
-          {!session && <Button className="flex-1" disabled={busy} onClick={() => start("focus")}>Enfoque</Button>}
-          {!session && <Button variant="secondary" className="flex-1" disabled={busy} onClick={() => start("break")}>Descanso</Button>}
-          {session?.status === "active" && <Button className="flex-1" disabled={busy} onClick={() => void run(pauseSessionAction, "Sesión pausada.")}>Pausar</Button>}
-          {session?.status === "paused" && <Button className="flex-1" disabled={busy} onClick={() => void run(resumeSessionAction, "Sesión reanudada.")}>Reanudar</Button>}
-          {session && <Button variant="secondary" className="flex-1" disabled={busy} onClick={() => void run(stopSessionAction, "Sesión detenida.")}>Detener</Button>}
-          {canRegisterDistraction && <Button variant="secondary" disabled={busy} onClick={() => setShowDistraction(true)}>Me distraje</Button>}
-        </div>
-      </div>
-      <div className="sm:hidden h-20" aria-hidden="true" />
-    </div>
+    </main>
   );
 }

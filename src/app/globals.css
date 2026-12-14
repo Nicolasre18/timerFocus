@@ -37,6 +37,10 @@ h3,
   outline-offset: 3px;
 }
 
+.app-shell:has([data-focus-immersive]) > .app-header {
+  display: none;
+}
+
 input,
 select,
 button {

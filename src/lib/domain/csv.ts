@@ -29,11 +29,15 @@ export function sessionsToCsv(
   timeZone: string,
   options?: { day?: string; tagNames?: Record<string, string> },
 ): string {
+  const labelsBySession = new Map<string, string[]>();
+  for (const distraction of distractions) {
+    const labels = labelsBySession.get(distraction.session_id);
+    if (labels) labels.push(distraction.label);
+    else labelsBySession.set(distraction.session_id, [distraction.label]);
+  }
+
   const rows = sessions.map((session) => {
-    const labels = distractions
-      .filter((distraction) => distraction.session_id === session.id)
-      .map((distraction) => distraction.label)
-      .join(" | ");
+    const labels = labelsBySession.get(session.id)?.join(" | ") ?? "";
     const tagName = session.tag_id ? options?.tagNames?.[session.tag_id] ?? "" : "";
     return [
       options?.day ?? localDayKey(session.started_at, timeZone),

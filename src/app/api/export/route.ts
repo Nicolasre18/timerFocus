@@ -1,5 +1,5 @@
 import { sessionsToCsv, sessionsToCsvRange } from "@/lib/domain/csv";
-import { getFocusData, requireUser } from "@/lib/data";
+import { getCurrentSettings, getHistoryData, getHistoryTags, isDayKey, requireUser } from "@/lib/data";
 import { localDayKey, sessionsForDay } from "@/lib/domain/metrics";
 
 export async function GET(request: Request) {
@@ -13,14 +13,19 @@ export async function GET(request: Request) {
   const date = url.searchParams.get("date") ?? "";
   const from = url.searchParams.get("from") ?? "";
   const to = url.searchParams.get("to") ?? "";
-  const { settings, sessions, distractions, tags } = await getFocusData();
-  const timeZone = settings.timezone;
+  const isRange = Boolean(from || to);
+  if (isRange ? !isDayKey(from) || !isDayKey(to) : !isDayKey(date)) {
+    return new Response(isRange ? "Rango inválido" : "Fecha inválida", { status: 400 });
+  }
+  const [start, end] = isRange ? [from, to].sort() : [date, date];
+  const { timezone: timeZone } = await getCurrentSettings();
+  const [{ sessions, distractions }, tags] = await Promise.all([
+    getHistoryData(start, end, timeZone, isRange ? "started" : "overlap"),
+    getHistoryTags(),
+  ]);
   const tagNames = Object.fromEntries(tags.map((tag) => [tag.id, tag.name]));
 
-  if (from || to) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
-      return new Response("Rango inválido", { status: 400 });
-    }
+  if (isRange) {
     const csvBody = sessionsToCsvRange(sessions, distractions, timeZone, from, to, tagNames);
     const rowCount = csvBody.split("\r\n").length - 1;
     if (rowCount <= 0) return new Response("No hay datos para este rango", { status: 404 });
@@ -32,10 +37,6 @@ export async function GET(request: Request) {
         "Cache-Control": "no-store",
       },
     });
-  }
-
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-    return new Response("Fecha inválida", { status: 400 });
   }
 
   const daySessions = sessionsForDay(sessions, date, timeZone)

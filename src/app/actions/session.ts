@@ -3,9 +3,9 @@
 import { revalidatePath } from "next/cache";
 
 import { isValidTimeZone, normalizeLabel, parseIntRange, parseMinutes } from "@/lib/domain/validation";
-import type { Session, SessionKind } from "@/lib/domain/session";
+import type { SessionKind } from "@/lib/domain/session";
 import { createClient } from "@/lib/supabase/server";
-import { nextBreakMinutes } from "@/lib/domain/cycles";
+import { defaultSettings, getCycleProgress } from "@/lib/data";
 
 export type ActionResult<T = null> = { ok: true; data: T } | { ok: false; error: string };
 
@@ -22,27 +22,24 @@ export async function settleExpiredAction(): Promise<ActionResult<number>> {
   const supabase = await createClient();
   const { data, error } = await supabase.rpc("focus_settle_expired", { p_now: now() });
   if (error) return fail(error.message);
-  refreshFocus();
+  if (data?.length) refreshFocus();
   return { ok: true, data: data?.length ?? 0 };
 }
 
 export async function startSessionAction(kind: SessionKind, tagId?: string | null): Promise<ActionResult> {
   const supabase = await createClient();
-  const { data: settings } = await supabase.from("focus_settings").select("*").maybeSingle();
-  const { data: sessions } = await supabase
-    .from("focus_sessions")
-    .select("*")
-    .order("started_at", { ascending: false })
-    .limit(200);
-
-  const minutes =
-    kind === "focus"
-      ? (settings?.focus_minutes ?? 25)
-      : nextBreakMinutes((sessions ?? []) as Session[], {
-          cyclesBeforeLongBreak: settings?.cycles_before_long_break ?? 4,
-          longBreakMinutes: settings?.long_break_minutes ?? 15,
-          breakMinutes: settings?.break_minutes ?? 5,
-        });
+  const { data: savedSettings, error: settingsError } = await supabase.from("focus_settings").select("*").maybeSingle();
+  if (settingsError) return fail(settingsError.message);
+  const settings = savedSettings ?? defaultSettings;
+  let minutes = settings.focus_minutes;
+  if (kind === "break") {
+    try {
+      const completedFocus = await getCycleProgress(supabase, settings);
+      minutes = completedFocus >= settings.cycles_before_long_break ? settings.long_break_minutes : settings.break_minutes;
+    } catch {
+      return fail("No se pudo cargar el ciclo de enfoque. Inténtalo de nuevo.");
+    }
+  }
 
   const { data, error } = await supabase.rpc("focus_start_session", {
     p_kind: kind,
